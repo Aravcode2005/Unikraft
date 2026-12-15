@@ -10,6 +10,7 @@
 #include <uk/essentials.h>
 #include <uk/plat/config.h>
 #include <uk/process.h>
+#include <uk/sched.h>
 #include <uk/syscall.h>
 #include <uk/thread.h>
 
@@ -55,7 +56,8 @@ static void __noreturn execve_ctx_switch(long arg0, long arg1)
 		uk_pr_debug("Waking up parent (tid %d)\n", pthread_parent->tid);
 		uk_thread_wake(tid2ukthread(pthread_parent->tid));
 		pthread_parent->state = POSIX_THREAD_RUNNING;
-	} else {
+	} else if (stack_old) {
+		/* stack_old is only set if we own it (see execve()) */
 		uk_free(this_thread->_mem.stack_a, stack_old);
 	}
 
@@ -90,6 +92,7 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	struct ukarch_execenv *execenv_new;
 	struct uk_thread *this_thread;
 	struct ukarch_ctx ctx_old;
+	struct uk_alloc *stack_a;
 	void *stack_old;
 	void *stack_new;
 	int rc = 0;
@@ -123,7 +126,17 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	 * corrupting it or wasting space. Use the threads's
 	 * stack allocator for the new stack.
 	 */
-	stack_new = uk_malloc(this_thread->_mem.stack_a, STACK_SIZE);
+	/* Threads that run on a caller-provided stack (e.g., pthreads, or
+	 * the child of a vfork() issued by such a thread) have no stack
+	 * allocator. Fall back to the scheduler's default stack allocator.
+	 */
+	stack_a = this_thread->_mem.stack_a;
+	if (!stack_a && this_thread->sched)
+		stack_a = this_thread->sched->a_stack;
+	if (!stack_a)
+		stack_a = uk_alloc_get_default();
+
+	stack_new = uk_malloc(stack_a, STACK_SIZE);
 	if (unlikely(!stack_new)) {
 		uk_pr_err("Could not allocate stack\n");
 		return -ENOMEM;
@@ -187,11 +200,15 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	 * operating on, in case we are not on the auxstack. We do both via
 	 * a context-switch trampoline that we execute on the new stack.
 	 */
-	stack_old = this_thread->_mem.stack;
+	/* Only hand the old stack over for freeing if it was allocated by
+	 * us. A stack without allocator belongs to the caller.
+	 */
+	stack_old = this_thread->_mem.stack_a ? this_thread->_mem.stack : NULL;
 	uk_pr_debug("%s: Old stack at %p - %p\n", loader_args.progname,
 		    stack_old, (void *)((uintptr_t)stack_old + STACK_SIZE));
 
 	this_thread->_mem.stack = stack_new;
+	this_thread->_mem.stack_a = stack_a;
 	this_thread->ctx = loader_args.ctx;
 
 	ukarch_ctx_init_entry2(&loader_args.ctx,
@@ -203,7 +220,7 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	UK_BUG(); /* noreturn */
 
 err_free_stack_new:
-	uk_free(this_thread->_mem.stack_a, stack_new);
+	uk_free(stack_a, stack_new);
 
 	return rc;
 }

@@ -319,8 +319,12 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		 */
 		child->_mem.stack = (void *)stack;
 
-		/* Also inherit the parent's stack allocator */
-		child->_mem.stack_a = t->_mem.stack_a;
+		/* The stack is provided by the caller (e.g., musl's
+		 * posix_spawn() places it in the parent's stack frame), so
+		 * the child does not own it and must never free it with an
+		 * allocator. execve() allocates an owned stack.
+		 */
+		child->_mem.stack_a = NULL;
 #else /* CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS */
 		ret = -ENOTSUP;
 		goto err_free_child;

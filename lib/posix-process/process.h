@@ -59,6 +59,8 @@ enum posix_process_state {
 
 struct posix_process {
 	pid_t pid;
+	pid_t pgid; /* process group ID */
+	pid_t sid;  /* session ID */
 	struct posix_process *parent;
 	struct uk_list_head children; /* child processes */
 	struct uk_list_head child_list_entry;

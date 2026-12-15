@@ -326,6 +326,16 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 	}
 
 	pprocess->parent = parent_pprocess;
+	/* Children inherit the process group and session of their parent.
+	 * A process without parent leads its own group and session.
+	 */
+	if (parent_pprocess) {
+		pprocess->pgid = parent_pprocess->pgid;
+		pprocess->sid = parent_pprocess->sid;
+	} else {
+		pprocess->pgid = pprocess->pid;
+		pprocess->sid = pprocess->pid;
+	}
 	if (parent_pprocess) {
 		uk_list_add_tail(&pprocess->child_list_entry,
 				 &parent_pprocess->children);

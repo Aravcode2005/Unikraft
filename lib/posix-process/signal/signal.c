@@ -203,10 +203,53 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 	return 0;
 }
 
+static void pprocess_signal_wake_paused(struct posix_process *pproc)
+{
+	struct posix_thread *thread, *threadn;
+
+	uk_pprocess_foreach_pthread(pproc, thread, threadn) {
+		if (thread->state == POSIX_THREAD_BLOCKED_SIGNAL)
+			uk_semaphore_up(&thread->signal->deliver_semaphore);
+	}
+}
+
+/* Send signal to every process of process group pgid */
+static int pprocess_signal_pgrp_do(pid_t pgid, int signum, siginfo_t *siginfo)
+{
+	struct posix_process *pproc;
+	bool found = false;
+	bool permitted = false;
+	int rc;
+
+	uk_pprocess_foreach(pproc) {
+		if (pproc->pgid != pgid)
+			continue;
+		found = true;
+
+		if (!signal_check_perm(pproc))
+			continue;
+		permitted = true;
+
+		/* signum == 0: only check for existence & permissions */
+		if (!signum || pprocess_signal_should_drop(pproc, signum))
+			continue;
+
+		rc = pprocess_signal_send(pproc, signum, siginfo);
+		if (unlikely(rc))
+			return rc;
+		pprocess_signal_wake_paused(pproc);
+	}
+
+	if (!found)
+		return -ESRCH;
+	if (!permitted)
+		return -EPERM;
+	return 0;
+}
+
 int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 {
 	struct posix_process *pproc = NULL;
-	struct posix_thread *thread, *threadn;
 	int rc;
 
 	if (unlikely(signum != 0 && !IS_VALID(signum)))
@@ -222,10 +265,11 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 	 * pid < -1 -> Send the signal to every process in the process group
 	 *             with ID equal to -pid.
 	 */
-	if (!pid || pid < -1) {
-		uk_pr_warn("pgroups not supported, delivering to every process\n");
-		pid = -1;
-	}
+	if (!pid)
+		return pprocess_signal_pgrp_do(uk_pprocess_current()->pgid,
+					       signum, siginfo);
+	if (pid < -1)
+		return pprocess_signal_pgrp_do(-pid, signum, siginfo);
 
 	/* pid == -1 -> Send the signal to every process for which the
 	 *              calling process has permissions to signal.
@@ -266,10 +310,7 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 		return rc;
 
 	/* Wake up any threads that may be paused */
-	uk_pprocess_foreach_pthread(pproc, thread, threadn) {
-		if (thread->state == POSIX_THREAD_BLOCKED_SIGNAL)
-			uk_semaphore_up(&thread->signal->deliver_semaphore);
-	}
+	pprocess_signal_wake_paused(pproc);
 
 	return 0;
 }

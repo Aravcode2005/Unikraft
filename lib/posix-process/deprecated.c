@@ -42,6 +42,9 @@
 #include <uk/print.h>
 #include <uk/syscall.h>
 #include <uk/arch/limits.h>
+#if CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
+#include "process.h"
+#endif /* CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */
 
 #define UNIKRAFT_SID      0
 #define UNIKRAFT_PGID     0
@@ -166,6 +169,107 @@ int pclose(FILE *stream __unused)
 	return -1;
 }
 
+#if CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
+static struct posix_process *pgrp_lookup(pid_t pid)
+{
+	return pid ? pid2pprocess(pid) : uk_pprocess_current();
+}
+
+static bool pgrp_is_leader_of_other_group(pid_t pid)
+{
+	struct posix_process *p;
+
+	uk_pprocess_foreach(p) {
+		if (p->pgid == pid && p->pid != pid)
+			return true;
+	}
+	return false;
+}
+
+UK_SYSCALL_R_DEFINE(pid_t, setsid)
+{
+	struct posix_process *self = uk_pprocess_current();
+
+	UK_ASSERT(self);
+
+	/* EPERM if we already lead a process group (or some other process
+	 * uses our PID as its process group ID)
+	 */
+	if (self->pgid == self->pid || pgrp_is_leader_of_other_group(self->pid))
+		return (pid_t) -EPERM;
+
+	self->sid = self->pid;
+	self->pgid = self->pid;
+	return self->sid;
+}
+
+UK_SYSCALL_R_DEFINE(pid_t, getsid, pid_t, pid)
+{
+	struct posix_process *p = pgrp_lookup(pid);
+
+	if (!p)
+		return (pid_t) -ESRCH;
+	return p->sid;
+}
+
+UK_SYSCALL_R_DEFINE(int, setpgid, pid_t, pid, pid_t, pgid)
+{
+	struct posix_process *self = uk_pprocess_current();
+	struct posix_process *target;
+	struct posix_process *p;
+	bool found = false;
+
+	UK_ASSERT(self);
+
+	if (pgid < 0)
+		return -EINVAL;
+
+	/* Target must be the caller or one of its children */
+	target = pgrp_lookup(pid);
+	if (!target || (target != self && target->parent != self))
+		return -ESRCH;
+
+	/* A session leader cannot change its process group */
+	if (target->sid == target->pid)
+		return -EPERM;
+
+	/* Target must be in the same session as the caller */
+	if (target->sid != self->sid)
+		return -EPERM;
+
+	if (!pgid)
+		pgid = target->pid;
+
+	/* Joining an existing group: it must exist in the same session */
+	if (pgid != target->pid) {
+		uk_pprocess_foreach(p) {
+			if (p->pgid == pgid && p->sid == self->sid) {
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			return -EPERM;
+	}
+
+	target->pgid = pgid;
+	return 0;
+}
+
+UK_SYSCALL_R_DEFINE(pid_t, getpgid, pid_t, pid)
+{
+	struct posix_process *p = pgrp_lookup(pid);
+
+	if (!p)
+		return (pid_t) -ESRCH;
+	return p->pgid;
+}
+
+UK_SYSCALL_R_DEFINE(pid_t, getpgrp)
+{
+	return uk_pprocess_current()->pgid;
+}
+#else /* !CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */
 UK_SYSCALL_R_DEFINE(pid_t, setsid)
 {
 	/* We have a single "session" with a single "process" */
@@ -207,6 +311,7 @@ UK_SYSCALL_R_DEFINE(pid_t, getpgrp)
 {
 	return UNIKRAFT_PGID;
 }
+#endif /* !CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */
 
 #if UK_LIBC_SYSCALLS
 int setpgrp(void)
